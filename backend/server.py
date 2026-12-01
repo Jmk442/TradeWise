@@ -458,6 +458,8 @@ async def historical(body: HistoricalIn):
 
 # ---------- Sources & Feeds ----------
 async def ensure_sources():
+    await db.sources.update_many({"slug": {"$in": feeds.RETIRED_SOURCE_SLUGS}},
+                                 {"$set": {"followed": False, "archived": True}})
     for s in feeds.DEFAULT_SOURCES:
         if not await db.sources.find_one({"slug": s["slug"]}):
             await db.sources.insert_one(Source(**s).to_mongo())
@@ -465,7 +467,7 @@ async def ensure_sources():
 
 @api.get("/sources")
 async def list_sources():
-    docs = await db.sources.find().sort("created_at", 1).to_list(100)
+    docs = await db.sources.find({"archived": {"$ne": True}}).sort("created_at", 1).to_list(100)
     return [Source.from_mongo(d).out() for d in docs]
 
 
@@ -482,7 +484,7 @@ async def add_source(body: SourceIn):
 
 @api.patch("/sources/{sid}")
 async def toggle_source(sid: str, followed: bool):
-    r = await db.sources.update_one({"_id": oid(sid)}, {"$set": {"followed": followed}})
+    r = await db.sources.update_one({"_id": oid(sid), "archived": {"$ne": True}}, {"$set": {"followed": followed}})
     if not r.matched_count:
         raise HTTPException(404, "Source not found")
     return {"ok": True}
@@ -490,7 +492,7 @@ async def toggle_source(sid: str, followed: bool):
 
 @api.get("/feed")
 async def feed():
-    sources = [Source.from_mongo(d) for d in await db.sources.find({"followed": True, "feed_url": {"$ne": None}}).to_list(100)]
+    sources = [Source.from_mongo(d) for d in await db.sources.find({"followed": True, "archived": {"$ne": True}, "feed_url": {"$ne": None}}).to_list(100)]
     results = await asyncio.gather(*(feeds.fetch_feed(s.feed_url) for s in sources))
     items, errors = [], []
     for s, (its, err) in zip(sources, results):
@@ -1115,7 +1117,7 @@ async def background_loop():
 async def today(market: Market = "ASX"):
     overview, setups, trades, trend, watch = await asyncio.gather(
         market_overview(market), list_setups(market=market), list_trades(market=market), mk.trending(market), list_watch(market))
-    followed_docs = await db.sources.find({"followed": True}).to_list(100)
+    followed_docs = await db.sources.find({"followed": True, "archived": {"$ne": True}}).to_list(100)
     followed = {str(d["_id"]) for d in followed_docs}
     watching = [s for s in setups if s["status"] == "Source verified" and (not s.get("source_id") or s["source_id"] in followed)][:3]
     positions = [t for t in trades if t["kind"] == "actual" and t["status"] == "open"]

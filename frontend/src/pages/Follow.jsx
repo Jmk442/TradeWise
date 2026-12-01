@@ -185,7 +185,7 @@ export default function Follow() {
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <div className="font-heading font-semibold">{s.name}</div>
-                  <div className="text-xs text-muted-foreground">{s.feed_type} feed · covers {s.region === "AU" ? "ASX" : s.region}</div>
+                  <div className="text-xs text-muted-foreground">{s.feed_type === "YouTube" ? "Optional video lessons" : "Written feed"} · covers {s.region === "AU" ? "ASX" : s.region}</div>
                 </div>
                 <Switch data-testid={`follow-toggle-${s.slug}`} checked={s.followed} onCheckedChange={(v) => toggle(s, v)} aria-label={`Follow ${s.name}`} />
               </div>

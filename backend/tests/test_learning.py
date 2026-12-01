@@ -180,3 +180,32 @@ def test_asx_imports_keep_conflicting_analysts_and_skip_bad_dates(server, monkey
         assert len({r['id'] for r in rows}) == 3
         assert (await server.learning_ideas('US'))['items'] == []
     asyncio.run(run())
+
+
+def test_existing_video_sources_are_retired_and_only_smb_is_seeded(server, monkeypatch):
+    async def run():
+        ids = []
+        for slug in ('tradertv-live', 'bear-bull-traders'):
+            record = server.Source(slug=slug, name=slug, url='https://example.com/', region='US',
+                                   feed_url='https://example.com/videos.xml', feed_type='YouTube').to_mongo()
+            ids.append((await server.db.sources.insert_one(record)).inserted_id)
+        await server.ensure_sources()
+        await server.ensure_sources()
+        active = await server.list_sources()
+        assert {s['slug'] for s in active} == {'the-bull-share-tips', 'stocktitan-news', 'smb-capital'}
+        assert [s['slug'] for s in active if s['feed_type'] == 'YouTube'] == ['smb-capital']
+        for source_id in ids:
+            source = await server.db.sources.find_one({'_id': source_id})
+            assert source['archived'] is True and source['followed'] is False
+            with pytest.raises(server.HTTPException) as error:
+                await server.toggle_source(str(source_id), True)
+            assert error.value.status_code == 404
+        requested = []
+        async def fetch(url):
+            requested.append(url)
+            return [], None
+        monkeypatch.setattr(server.feeds, 'fetch_feed', fetch)
+        await server.feed()
+        assert len(requested) == 3
+        assert 'https://example.com/videos.xml' not in requested
+    asyncio.run(run())
