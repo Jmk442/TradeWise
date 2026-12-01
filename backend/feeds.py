@@ -10,6 +10,10 @@ CASHTAG = re.compile(r"\$([A-Z]{1,5}(?:\.AX)?)\b")
 _cache = {}
 
 DEFAULT_SOURCES = [
+    {"slug": "the-bull-share-tips", "name": "The Bull - 18 Share Tips", "url": "https://thebull.com.au/category/18-share-tips/",
+     "region": "AU", "feed_url": "https://thebull.com.au/category/18-share-tips/feed/", "feed_type": "RSS"},
+    {"slug": "stocktitan-news", "name": "StockTitan company news", "url": "https://www.stocktitan.net/news/",
+     "region": "US", "feed_url": "https://www.stocktitan.net/rss", "feed_type": "RSS"},
     {"slug": "tradertv-live", "name": "TraderTV Live", "url": "https://tradertv.live/", "region": "US",
      "feed_url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCn75vF3UxwWeWPAY4-5Z6HQ", "feed_type": "YouTube"},
     {"slug": "smb-capital", "name": "SMB Capital", "url": "https://www.youtube.com/@smbcapital", "region": "US",

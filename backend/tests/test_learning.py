@@ -1,0 +1,182 @@
+"""Exercise source import and practice flow with an isolated in-memory database.
+
+Install test extras with pip install -r backend/tests/requirements.txt.
+"""
+import asyncio
+import importlib.util
+import sys
+import types
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+from mongomock_motor import AsyncMongoMockClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import learning
+
+ARTICLE = '''<article><div class="entry-content"><h2>Alex Example, Research Firm</h2>
+<h4>BUY – Example Mining (BHP)</h4><p>Rising copper output is the analyst's stated reason.</p>
+<h4>HOLD – Example Bank (CBA)</h4><p>Watch funding costs and margins.</p>
+<h2>Pat Example, Other Firm</h2><h4>SELL – Example Mining (BHP)</h4><p>This analyst sees valuation risk.</p>
+</div></article>'''
+
+
+def quote(symbol):
+    return {"symbol": symbol, "price": 40.0, "as_of": datetime.now(timezone.utc).isoformat(),
+            "currency": "AUD" if symbol.endswith('.AX') else "USD", "exchange": "ASX"}
+
+
+@pytest.fixture
+def server(monkeypatch):
+    monkeypatch.setenv('MONGO_URL', 'mongodb://127.0.0.1:27017')
+    monkeypatch.setenv('DB_NAME', 'tradewise_unit_tests')
+    fake_ai = types.ModuleType('ai_assess')
+    fake_ai.run_assessment = None
+    monkeypatch.setitem(sys.modules, 'ai_assess', fake_ai)
+    spec = importlib.util.spec_from_file_location('learning_test_server', Path(__file__).resolve().parents[1] / 'server.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.client.close()
+    module.db = AsyncMongoMockClient().tradewise_unit_tests
+    learning._sync_lock = asyncio.Lock()
+    return module
+
+
+def test_parser_keeps_opinions_and_analysts_separate():
+    item = {'link': 'https://thebull.com.au/18-share-tips/example/', 'published': '2026-12-01T00:00:00+00:00', 'title': 'Weekly ideas'}
+    ideas = learning.bull_ideas(ARTICLE, item)
+    assert [(x['ticker'], x['stance']) for x in ideas] == [('BHP', 'buy'), ('CBA', 'hold'), ('BHP', 'sell')]
+    assert ideas[2]['analyst'] == 'Pat Example, Other Firm'
+    assert all('entry' not in x and 'stop' not in x and 'target' not in x for x in ideas)
+    assert learning.idea_key('source', ideas[0]) != learning.idea_key('source', ideas[2])
+
+
+def test_news_requires_publisher_ticker_and_keeps_direction_unknown():
+    item = {'link': 'https://www.stocktitan.net/news/AAPL/example.html', 'title': 'Apple announcement', 'published': '2026-12-01T00:00:00Z'}
+    assert learning.stocktitan_idea(item)['stance'] == 'watch'
+    assert learning.stocktitan_idea(item)['market'] == 'US'
+    assert learning.stocktitan_idea({**item, 'link': 'https://other.example/news/AAPL/example.html'}) is None
+    assert learning.stocktitan_idea({**item, 'link': 'https://www.stocktitan.net/news/no-ticker/'}) is None
+
+
+def test_feedback_waits_for_a_newer_price_and_never_backdates_entry():
+    idea = {'baseline': {'price': 100, 'as_of': '2026-12-01T01:00:00Z'}}
+    assert learning.feedback(idea, None)['change_pct'] is None
+    assert learning.feedback(idea, {'price': 110, 'as_of': '2026-12-01T00:59:00Z'})['change_pct'] is None
+    assert learning.feedback(idea, {'price': 110, 'as_of': '2026-12-01T02:00:00Z'})['change_pct'] == 10
+    assert learning.timestamp('2026-12-01') is None
+
+
+def test_import_retry_failure_and_practice_flow(server, monkeypatch):
+    async def run():
+        await server.ensure_sources()
+        now = datetime.now(timezone.utc).isoformat()
+        item = {'link': 'https://www.stocktitan.net/news/AAPL/example.html', 'title': 'Apple announces earnings', 'published': now, 'summary': ''}
+        async def fetch(url):
+            return ([item], None) if 'stocktitan' in url else ([], None)
+        async def safe_quote(symbol):
+            return quote(symbol)
+        monkeypatch.setattr(learning.feeds, 'fetch_feed', fetch)
+        monkeypatch.setattr(learning.mk, 'safe_quote', safe_quote)
+        first = await learning.sync(server.db)
+        assert first['imported'] == 1
+        original = await server.db.learning_ideas.find_one({})
+        assert await server.db.learning_ideas.count_documents({}) == 1
+        await learning.sync(server.db, force=True)
+        assert await server.db.learning_ideas.count_documents({}) == 1
+        assert (await server.db.learning_ideas.find_one({}))['baseline'] == original['baseline']
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+            assert (await client.get('/api/learning/ideas?market=ASX')).json()['items'] == []
+            response = await client.get('/api/learning/ideas?market=US')
+            assert response.status_code == 200
+            idea = response.json()['items'][0]
+            assert idea['ticker'] == 'AAPL'
+            body = {'learning_id': idea['id'], 'kind': 'simulated', 'ticker': 'AAPL', 'market': 'US',
+                    'entry_price': 40, 'quantity': 2, 'entry_time': now,
+                    'learning_plan': {'reason': 'I will compare the earnings with expectations.',
+                                      'risk': 'Margins could fall even if sales increase.',
+                                      'review_on': datetime.now().date().isoformat()}}
+            assert (await client.post('/api/trades', json={**body, 'kind': 'actual'})).status_code == 422
+            assert (await client.post('/api/trades', json={**body, 'ticker': 'MSFT'})).status_code == 422
+            assert (await client.post('/api/trades', json={**body, 'learning_plan': None})).status_code == 422
+            saved = await client.post('/api/trades', json=body)
+            assert saved.status_code == 200, saved.text
+            trade = saved.json()
+            assert trade['kind'] == 'simulated'
+            assert trade['learning']['source_url'] == item['link']
+            assert isinstance(trade['learning_plan']['review_on'], str)
+            assert trade['unrealised_pnl'] == 0
+            closed = await client.patch('/api/trades/' + trade['id'], json={'status': 'closed', 'exit_price': 45, 'exit_time': now})
+            assert closed.status_code == 200
+            assert closed.json()['realised_pnl'] == 10
+            # Ordinary callers and legacy records continue to work without learning fields.
+            ordinary = {k: v for k, v in body.items() if k not in ('learning_id', 'learning_plan')}
+            assert (await client.post('/api/trades', json=ordinary)).status_code == 200
+        async def failing(url):
+            return [], 'Feed unavailable'
+        monkeypatch.setattr(learning.feeds, 'fetch_feed', failing)
+        await learning.sync(server.db, force=True)
+        assert await server.db.learning_ideas.count_documents({}) == 1
+        source = await server.db.sources.find_one({'slug': 'stocktitan-news'})
+        assert source['learning_sync']['error']
+        assert source['learning_sync']['succeeded_at']
+    asyncio.run(run())
+
+
+def test_unfollow_hides_ideas_and_missing_baseline_recovers(server, monkeypatch):
+    async def run():
+        await server.ensure_sources()
+        source = await server.db.sources.find_one({'slug': 'stocktitan-news'})
+        await server.db.learning_ideas.insert_one({'_id': 'test-idea', 'ticker': 'AAPL', 'market': 'US', 'symbol': 'AAPL',
+            'source_id': str(source['_id']), 'source_name': source['name'], 'source_kind': 'Company announcement',
+            'stance': 'watch', 'published_at': datetime.now(timezone.utc).isoformat(), 'baseline': None})
+        async def safe_quote(symbol):
+            return quote(symbol)
+        monkeypatch.setattr(learning.mk, 'safe_quote', safe_quote)
+        result = await server.learning_ideas('US')
+        assert result['items'][0]['baseline']['price'] == 40
+        await server.db.sources.update_one({'_id': source['_id']}, {'$set': {'followed': False}})
+        assert (await server.learning_ideas('US'))['items'] == []
+        assert await server.db.learning_ideas.count_documents({}) == 1
+    asyncio.run(run())
+
+
+def test_asx_imports_keep_conflicting_analysts_and_skip_bad_dates(server, monkeypatch):
+    async def run():
+        await server.ensure_sources()
+        item = {'link': 'https://thebull.com.au/18-share-tips/example/',
+                'title': 'Weekly share ideas', 'published': datetime.now(timezone.utc).isoformat()}
+        stale = {**item, 'link': 'https://thebull.com.au/18-share-tips/old/',
+                 'published': (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()}
+        future = {**item, 'published': (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}
+        async def fetch(url):
+            return ([item, stale, future, {**item, 'published': None}], None) if 'thebull' in url else ([], None)
+        requests = []
+        class PublicArticle:
+            def __init__(self, **kwargs):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                pass
+            async def get(self, url, **kwargs):
+                requests.append(url)
+                return httpx.Response(200, text=ARTICLE, request=httpx.Request('GET', url))
+        async def safe_quote(symbol):
+            await asyncio.sleep(0)
+            return quote(symbol)
+        monkeypatch.setattr(learning.feeds, 'fetch_feed', fetch)
+        monkeypatch.setattr(learning.httpx, 'AsyncClient', PublicArticle)
+        monkeypatch.setattr(learning.mk, 'safe_quote', safe_quote)
+        results = await asyncio.gather(learning.sync(server.db), learning.sync(server.db))
+        assert sum(r['imported'] for r in results) == 3
+        assert requests == [item['link']]
+        rows = (await server.learning_ideas('ASX'))['items']
+        assert len(rows) == 3
+        assert all(r['symbol'].endswith('.AX') and r['currency'] == 'AUD' for r in rows)
+        assert len({r['id'] for r in rows}) == 3
+        assert (await server.learning_ideas('US'))['items'] == []
+    asyncio.run(run())

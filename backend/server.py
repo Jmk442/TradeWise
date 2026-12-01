@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import os
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from typing import Annotated, Any, List, Literal, Optional
 from zoneinfo import ZoneInfo
@@ -11,7 +11,7 @@ from dateutil import parser as dparser
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_serializer, field_validator
 from starlette.middleware.cors import CORSMiddleware
 
 ROOT_DIR = Path(__file__).parent
@@ -21,6 +21,7 @@ import market as mk  # noqa: E402
 import feeds  # noqa: E402
 import channels as chn  # noqa: E402
 import calendar_data as cal  # noqa: E402
+import learning  # noqa: E402
 from ai_assess import run_assessment  # noqa: E402
 
 client = AsyncIOMotorClient(os.environ["MONGO_URL"])
@@ -114,6 +115,21 @@ class OutcomeIn(BaseModel):
     exit: Optional[float] = None
 
 
+class LearningPlan(BaseModel):
+    reason: str = Field(min_length=1, max_length=2000)
+    risk: str = Field(min_length=1, max_length=2000)
+    review_on: date
+
+    @field_validator("reason", "risk", mode="before")
+    @classmethod
+    def trim_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_serializer("review_on")
+    def serialize_review_on(self, value):
+        return value.isoformat()
+
+
 class TradeIn(BaseModel):
     kind: Literal["actual", "simulated", "hypothetical"]
     ticker: str
@@ -131,6 +147,8 @@ class TradeIn(BaseModel):
     assessment_id: Optional[str] = None
     setup_id: Optional[str] = None
     fees: float = Field(default=0, ge=0)
+    learning_id: Optional[str] = None
+    learning_plan: Optional[LearningPlan] = None
 
 
 class Trade(BaseDocument, TradeIn):
@@ -489,6 +507,36 @@ async def import_parse(body: ImportIn):
     return {"candidates": feeds.parse_messages(body.text, body.platform)}
 
 
+@api.post("/learning/sync")
+async def sync_learning():
+    return await learning.sync(db)
+
+
+@api.get("/learning/ideas")
+async def learning_ideas(market: Market = "ASX"):
+    sources = await db.sources.find({"followed": True, "slug": {"$in": list(learning.SOURCES)}}).to_list(100)
+    source_ids = [str(s["_id"]) for s in sources]
+    docs = await db.learning_ideas.find({"market": market, "source_id": {"$in": source_ids}}).sort("published_at", -1).to_list(60)
+    quotes = await quotes_for([d["symbol"] for d in docs])
+    items = []
+    now = datetime.now(timezone.utc)
+    for doc in docs:
+        q = quotes.get(doc["symbol"])
+        currency = mk.MARKETS[market]["currency"]
+        if q and q.get("currency") != currency:
+            q = None
+        if not doc.get("baseline") and q and q["price"] > 0:
+            baseline = {"price": q["price"], "as_of": q["as_of"], "observed_at": now_iso()}
+            await db.learning_ideas.update_one({"_id": doc["_id"], "baseline": None}, {"$set": {"baseline": baseline}})
+            doc = await db.learning_ideas.find_one({"_id": doc["_id"]})
+        published = learning.timestamp(doc.get("published_at"))
+        items.append({**doc, "id": str(doc["_id"]), "_id": None, "currency": currency,
+                      "latest_price": q["price"] if q else None, "latest_price_at": q["as_of"] if q else None,
+                      "historical": not published or now - published > timedelta(days=7),
+                      "lesson": learning.lesson(doc), "feedback": learning.feedback(doc, q)})
+    return {"items": items, "sources": [{"name": s["name"], "region": s["region"], "sync": s.get("learning_sync")} for s in sources]}
+
+
 # ---------- Setups & Freshness ----------
 def freshness(s: dict, q):
     now = datetime.now(timezone.utc)
@@ -627,6 +675,8 @@ async def enrich_trades(docs):
     qs = await quotes_for([t["symbol"] for t in trades if t["status"] == "open"])
     aids = [ObjectId(t["assessment_id"]) for t in trades if t.get("assessment_id") and ObjectId.is_valid(t["assessment_id"])]
     amap = {str(a["_id"]): a for a in await db.assessments.find({"_id": {"$in": aids}}).to_list(500)}
+    learning_ids = [t["learning_id"] for t in trades if t.get("learning_id")]
+    ideas = {d["_id"]: d for d in await db.learning_ideas.find({"_id": {"$in": learning_ids}}).to_list(500)} if learning_ids else {}
     for t in trades:
         q = qs.get(t["symbol"]) if t["status"] == "open" else None
         t["latest_price"] = q["price"] if q else None
@@ -655,6 +705,15 @@ async def enrich_trades(docs):
                 if abs(t["assessment"]["change_since_pct"]) >= 5 and t["status"] == "open":
                     flags.append(f"Moved {t['assessment']['change_since_pct']}% since your assessment.")
         t["needs_review"] = flags
+        idea = ideas.get(t.get("learning_id"))
+        if idea:
+            t["learning"] = {"source_name": idea["source_name"], "source_url": idea["source_url"],
+                             "published_at": idea["published_at"], "stance": idea["stance"],
+                             "headline": idea["headline"], "source_kind": idea["source_kind"]}
+            plan = t.get("learning_plan") or {}
+            review_on = plan.get("review_on")
+            if review_on and review_on <= datetime.now(ZoneInfo(mk.MARKETS[t["market"]]["tz"])).date().isoformat():
+                flags.append("Your practice review date has arrived. Compare the result with your original reasoning.")
     return trades
 
 
@@ -670,6 +729,16 @@ async def list_trades(market: Optional[Market] = None, kind: Optional[str] = Non
 
 @api.post("/trades")
 async def create_trade(body: TradeIn):
+    if body.learning_id:
+        idea = await db.learning_ideas.find_one({"_id": body.learning_id})
+        if not idea:
+            raise HTTPException(404, "Learning idea not found.")
+        if body.kind != "simulated" or not body.learning_plan:
+            raise HTTPException(422, "Learning ideas need a practice trade with your reasoning, risk and review date.")
+        if body.market != idea["market"] or body.ticker.upper().removesuffix(".AX") != idea["ticker"]:
+            raise HTTPException(422, "The practice stock and market must match the original learning idea.")
+        if not body.entry_time:
+            raise HTTPException(422, "Record when you made this practice decision.")
     if body.status == "closed" and not (body.exit_price and body.exit_time):
         raise HTTPException(422, "A closed trade needs an actual exit price and exit time.")
     check_levels(body.direction, body.entry_price, body.stop, body.target)
@@ -1018,6 +1087,15 @@ async def calendar(market: Market = "ASX"):
 
 
 # ---------- Background ----------
+async def learning_loop():
+    while True:
+        try:
+            await learning.sync(db)
+        except Exception:
+            logger.exception("learning source sync error")
+        await asyncio.sleep(600)
+
+
 async def background_loop():
     while True:
         try:
@@ -1082,9 +1160,16 @@ async def startup():
     await ensure_sources()
     await db.alerts.create_index("key", unique=True)
     await db.setups.create_index("ext_key", sparse=True)
+    await db.learning_ideas.create_index([("market", 1), ("source_id", 1), ("published_at", -1)])
     app.state.bg = asyncio.create_task(background_loop())
+    app.state.learning_bg = asyncio.create_task(learning_loop())
 
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    tasks = [getattr(app.state, name, None) for name in ("bg", "learning_bg")]
+    for task in tasks:
+        if task:
+            task.cancel()
+    await asyncio.gather(*(task for task in tasks if task), return_exceptions=True)
     client.close()

@@ -25,12 +25,14 @@ export const TradeDialog = ({ open, onOpenChange, prefill, onSaved }) => {
   const [busy, setBusy] = useState(false);
   useEffect(() => { if (open) setF({ ...blank, ...(prefill || {}) }); }, [open, prefill]);
   const set = (k) => (e) => setF({ ...f, [k]: e?.target ? e.target.value : e });
+  const incompleteLesson = f.learning_id && (!f.entry_time || !f.learning_plan?.review_on
+    || !(f.learning_plan?.reason || "").trim() || !(f.learning_plan?.risk || "").trim());
 
   const save = async () => {
     setBusy(true);
     try {
       const body = {
-        ...f, market: f.market || market, entry_price: num(f.entry_price), quantity: num(f.quantity), stop: num(f.stop), target: num(f.target),
+        ...f, kind: f.learning_id ? "simulated" : f.kind, market: f.market || market, entry_price: num(f.entry_price), quantity: num(f.quantity), stop: num(f.stop), target: num(f.target),
         exit_price: num(f.exit_price), entry_time: f.entry_time || null, exit_time: f.exit_time || null,
       };
       const { data } = await api.post("/trades", body);
@@ -48,13 +50,13 @@ export const TradeDialog = ({ open, onOpenChange, prefill, onSaved }) => {
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg" data-testid="trade-dialog">
         <DialogHeader>
-          <DialogTitle className="font-heading">Record a trade</DialogTitle>
-          <DialogDescription>Only record "Actual" if you really placed it with your broker. TradeWise never places orders.</DialogDescription>
+          <DialogTitle className="font-heading">{f.learning_id ? "Make a practice decision" : "Record a trade"}</DialogTitle>
+          <DialogDescription>{f.learning_id ? "Choose your own direction and assumed entry. Record your reasoning now so you can compare it with what happens later." : 'Only record "Actual" if you really placed it with your broker. TradeWise never places orders.'}</DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
-          <Seg value={f.kind} onChange={set("kind")} testid="trade-kind" options={[["actual", "Actual"], ["simulated", "Practice"], ["hypothetical", "Hypothetical"]]} />
+          {f.learning_id ? <p className="text-sm text-primary">Practice journal · simulated money</p> : <Seg value={f.kind} onChange={set("kind")} testid="trade-kind" options={[["actual", "Actual"], ["simulated", "Practice"], ["hypothetical", "Hypothetical"]]} />}
           <div className="grid grid-cols-2 gap-3">
-            <Field label={`Ticker (${f.market || market})`}><Input data-testid="trade-ticker-input" value={f.ticker} onChange={set("ticker")} placeholder={market === "ASX" ? "BHP" : "AAPL"} className="h-11 uppercase" /></Field>
+            <Field label={`Ticker (${f.market || market})`}><Input data-testid="trade-ticker-input" readOnly={!!f.learning_id} value={f.ticker} onChange={set("ticker")} placeholder={market === "ASX" ? "BHP" : "AAPL"} className="h-11 uppercase" /></Field>
             <Field label="Direction"><Seg value={f.direction} onChange={set("direction")} testid="trade-direction" options={[["long", "Long"], ["short", "Short"]]} /></Field>
             <Field label="Entry price"><Input data-testid="trade-entry-input" type="number" step="any" value={f.entry_price} onChange={set("entry_price")} className="h-11" /></Field>
             <Field label="Quantity (required)"><Input data-testid="trade-qty-input" type="number" step="any" value={f.quantity} onChange={set("quantity")} className="h-11" /></Field>
@@ -69,8 +71,17 @@ export const TradeDialog = ({ open, onOpenChange, prefill, onSaved }) => {
               </>
             )}
           </div>
+          {f.learning_id && <div className="space-y-3 border-t pt-4">
+            <Field label="Why would you take this practice trade?" hint="Explain the evidence in your own words.">
+              <Textarea value={f.learning_plan?.reason || ""} onChange={(e) => setF({ ...f, learning_plan: { ...f.learning_plan, reason: e.target.value } })} rows={3} />
+            </Field>
+            <Field label="What could go wrong?" hint="What would make you change your mind?">
+              <Textarea value={f.learning_plan?.risk || ""} onChange={(e) => setF({ ...f, learning_plan: { ...f.learning_plan, risk: e.target.value } })} rows={2} />
+            </Field>
+            <Field label="Review date"><Input type="date" value={f.learning_plan?.review_on || ""} onChange={(e) => setF({ ...f, learning_plan: { ...f.learning_plan, review_on: e.target.value } })} className="h-11" /></Field>
+          </div>}
           <Field label="Notes"><Textarea data-testid="trade-notes-input" value={f.notes} onChange={set("notes")} rows={2} /></Field>
-          <Button data-testid="trade-save-button" onClick={save} disabled={busy || !f.ticker || !f.entry_price || !f.quantity} className="h-11 w-full">
+          <Button data-testid="trade-save-button" onClick={save} disabled={busy || !f.ticker || !f.entry_price || !f.quantity || incompleteLesson} className="h-11 w-full">
             {busy ? "Saving…" : "Save trade"}
           </Button>
         </div>
