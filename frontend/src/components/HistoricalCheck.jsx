@@ -31,8 +31,9 @@ export const HistoricalCheck = () => {
 
   const save = async () => {
     try {
-      await api.post("/trades", { kind: "hypothetical", ticker: f.ticker, market, direction: f.direction, entry_price: res.entry, quantity: num(f.quantity) || 1,
-        entry_time: res.decision_at, stop: num(f.stop), target: num(f.target), status: "closed", exit_price: res.exit_price, exit_time: res.exit_at, fees: Math.round((res.fees + res.slippage) * 100) / 100,
+      const inputs = res.inputs;
+      await api.post("/trades", { kind: "hypothetical", ticker: inputs.ticker, market: inputs.market, direction: inputs.direction, entry_price: res.entry, quantity: inputs.quantity,
+        entry_time: res.entry_at, stop: inputs.stop, target: inputs.target, status: "closed", exit_price: res.exit_price, exit_time: res.exit_at, fees: Math.round((res.fees + res.slippage) * 100) / 100,
         notes: `From 'What would have happened'. Includes ${money(res.fees + res.slippage, res.currency)} fees + slippage.` });
       toast.success("Saved to My Trades as hypothetical");
     } catch (e) { toast.error(errMsg(e)); }
@@ -80,8 +81,8 @@ export const HistoricalCheck = () => {
             <Stat l="Stop / target reached" v={`${res.stop_reached ? "Stop hit" : "Stop not hit"} · ${res.target_reached ? "Target hit" : "Target not hit"}`} />
           </div>
           <div className="tw-card">
-            <PriceChart data={res.candles} intraday={f.horizon === "same_day"} testid="hist-chart" lines={[
-              { y: res.entry, label: "Entry", kind: "entry" }, num(f.stop) && { y: num(f.stop), label: "Stop", kind: "stop" }, num(f.target) && { y: num(f.target), label: "Target", kind: "target" },
+            <PriceChart data={res.candles} intraday={res.inputs.horizon === "same_day"} testid="hist-chart" lines={[
+              { y: res.entry, label: "Entry", kind: "entry" }, res.inputs.stop && { y: res.inputs.stop, label: "Stop", kind: "stop" }, res.inputs.target && { y: res.inputs.target, label: "Target", kind: "target" },
             ].filter(Boolean)} />
           </div>
           <div className="tw-card text-sm" data-testid="hist-known">

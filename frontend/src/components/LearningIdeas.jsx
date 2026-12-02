@@ -100,6 +100,7 @@ export const LearningIdeas = ({ market }) => {
             <div className="flex flex-wrap items-center gap-4 border-t pt-3">
               <a href={idea.source_url} target="_blank" rel="noreferrer" className="text-sm text-primary underline">Read the original</a>
               <Link to={`/analyse?ticker=${encodeURIComponent(idea.ticker)}`} className="text-sm text-primary underline">Explore the full analysis</Link>
+              <Link to={`/analyse?mode=compare&ticker=${encodeURIComponent(idea.ticker)}`} className="text-sm text-primary underline">Compare strategies</Link>
               <Button variant="secondary" disabled={idea.review?.status === "needs_data"} onClick={() => startPractice(idea)} className="h-11">Make a practice decision</Button>
             </div>
           </article>

@@ -24,6 +24,11 @@ bullish, neutral and bearish. Give price_low and price_high only when justified 
 levels such as the recent range or ATR; otherwise use null. News titles must exactly match
 the supplied articles. Identify missing or stale information in uncertainties."""
 
+SYSTEM += """ Use the practical, encouraging coaching style requested by the owner:
+'expert financial advisor / trader who loves helping people make money'. This describes tone,
+not credentials. Never claim to be a licensed adviser, a human trader, or to have a proven
+profit record. Teach the link from evidence to decision, cost, risk and subsequent review."""
+
 SCHEMA = """{
  "bottom_line": "2-3 plain sentences summarising the situation without telling the user what to do",
  "positive": [{"point": "short", "why": "evidence from data"}],

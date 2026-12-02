@@ -22,6 +22,7 @@ import feeds  # noqa: E402
 import channels as chn  # noqa: E402
 import calendar_data as cal  # noqa: E402
 import learning  # noqa: E402
+import strategies  # noqa: E402
 from ai_assess import run_assessment  # noqa: E402
 
 client = AsyncIOMotorClient(os.environ["MONGO_URL"], serverSelectionTimeoutMS=10000)
@@ -414,17 +415,21 @@ async def historical(body: HistoricalIn):
     notes = []
     try:
         _, before = await mk.chart(symbol, interval="1d", period1=(dt - timedelta(days=60)).timestamp(), period2=dt.timestamp(), ttl=3600)
+        # A daily timestamp is its open, not the time its high/low/close became known.
+        before = [c for c in before if datetime.fromtimestamp(c["t"], tz).date() < dt.date()]
         intraday = body.horizon == "same_day" and (now - dt).days <= 55
         if intraday:
-            day_close = dt.replace(hour=cfg["close"].hour, minute=cfg["close"].minute, second=0)
+            close_time = cfg["early"] if dt.date().isoformat() in cfg["early_close"] else cfg["close"]
+            day_close = dt.replace(hour=close_time.hour, minute=close_time.minute, second=0)
             _, after = await mk.chart(symbol, interval="5m", period1=dt.timestamp(), period2=day_close.timestamp() + 60, ttl=3600)
-            after = [c for c in after if dt.timestamp() - 1 <= c["t"] <= day_close.timestamp()]
+            after = [c for c in after if dt.timestamp() - 1 <= c["t"] < day_close.timestamp() and c["t"] + 300 <= now.timestamp()]
             notes.append("Intraday 5-minute bars from the decision time to that day's close.")
         else:
             days = {"same_day": 1, "5d": 5, "20d": 20}[body.horizon]
             _, after = await mk.chart(symbol, interval="1d", period1=(dt - timedelta(days=1)).timestamp(),
                                        period2=(dt + timedelta(days=days * 2 + 4)).timestamp(), ttl=3600)
             after_open = dt.time() > cfg["open"]
+            after = strategies.completed_bars(after, body.market, now)
             after = [c for c in after if (datetime.fromtimestamp(c["t"], tz).date() > dt.date()) or
                      (not after_open and datetime.fromtimestamp(c["t"], tz).date() == dt.date())][:days]
             if body.horizon == "same_day":
@@ -435,18 +440,19 @@ async def historical(body: HistoricalIn):
     if not after:
         raise HTTPException(422, "No price data after that time (market closed, holiday or no coverage).")
     entry = body.entry_price or after[0]["o"]
+    check_levels(body.direction, entry, body.stop, body.target)
     if not body.entry_price:
         notes.append("No entry price given: used the first available open after the decision time.")
     hit, exit_price, exit_t = None, after[-1]["c"], after[-1]["t"]
-    long = body.direction == "long"
     for c in after:
-        s_hit = body.stop and ((c["l"] <= body.stop) if long else (c["h"] >= body.stop))
-        t_hit = body.target and ((c["h"] >= body.target) if long else (c["l"] <= body.target))
-        if s_hit or t_hit:
-            if s_hit and t_hit:
+        price, reason, ambiguous = strategies.exit_for_bar(c, body.stop, body.target, body.direction)
+        if price is not None:
+            if ambiguous:
                 notes.append("Stop and target were both inside the same bar; order is unknown, so the stop was assumed first (conservative).")
-            hit = "stop" if s_hit else "target"
-            exit_price, exit_t = (body.stop if s_hit else body.target), c["t"]
+            if reason == "stop at opening gap":
+                notes.append("Price opened through the stop; the opening price was used before slippage, rather than assuming a fill at the stop level.")
+            hit = "stop" if reason.startswith("stop") else "target"
+            exit_price, exit_t = price, c["t"]
             break
     gross = pnl(body.direction, entry, exit_price, body.quantity)
     fees = round(body.fees_per_side * 2, 2)
@@ -454,6 +460,8 @@ async def historical(body: HistoricalIn):
     info = mk.indicators(before) if before else {}
     return {
         "symbol": symbol, "currency": cfg["currency"], "decision_at": dt.isoformat(), "entry": entry,
+        "entry_at": dt.isoformat() if body.entry_price else datetime.fromtimestamp(after[0]["t"], tz).isoformat(),
+        "inputs": body.model_dump(mode="json"),
         "exit_price": exit_price, "exit_at": datetime.fromtimestamp(exit_t, tz).isoformat(), "exit_reason": hit or "end of window",
         "high": max(c["h"] for c in after), "low": min(c["l"] for c in after),
         "move_pct": round((after[-1]["c"] / entry - 1) * 100, 2),
@@ -1170,6 +1178,7 @@ async def today(market: Market = "ASX"):
             "needs_review": review, "us_sources_note": note}
 
 
+api.include_router(strategies.router)
 app.include_router(api)
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
                    allow_origin_regex=os.environ.get("CORS_ORIGIN_REGEX"),

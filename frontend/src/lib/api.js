@@ -1,7 +1,7 @@
 import axios from "axios";
 import { formatDistanceToNow } from "date-fns";
 
-export const api = axios.create({ baseURL: `${process.env.REACT_APP_BACKEND_URL}/api`, timeout: 120000 });
+export const api = axios.create({ baseURL: `${(process.env.REACT_APP_BACKEND_URL || "").replace(/\/$/, "")}/api`, timeout: 120000 });
 
 export const errMsg = (e) => {
   const d = e?.response?.data?.detail;

@@ -246,3 +246,28 @@ def test_existing_video_sources_are_retired_and_only_smb_is_seeded(server, monke
         assert len(requested) == 3
         assert 'https://example.com/videos.xml' not in requested
     asyncio.run(run())
+
+
+def test_historical_check_excludes_decision_day_close_and_models_a_stop_gap(server, monkeypatch):
+    async def run():
+        tz = server.ZoneInfo('America/New_York')
+        day = datetime.now(tz).date() - timedelta(days=30)
+        decision = datetime.combine(day, datetime.min.time(), tzinfo=tz).replace(hour=11)
+        def bar(when, price):
+            return {'t': int(when.timestamp()), 'o': price, 'h': price + 2, 'l': price - 2, 'c': price, 'v': 100}
+        prior = bar(decision - timedelta(days=1), 100)
+        not_yet_known = bar(decision.replace(hour=9, minute=30), 900)
+        subsequent = bar((decision + timedelta(days=1)).replace(hour=9, minute=30), 80)
+        calls = 0
+        async def chart(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return {}, [prior, not_yet_known] if calls == 1 else [subsequent]
+        monkeypatch.setattr(server.mk, 'chart', chart)
+        body = server.HistoricalIn(ticker='AAPL', market='US', decision_at=decision.isoformat(),
+            entry_price=100, quantity=1, stop=95, target=110, horizon='5d', slippage_pct=0)
+        result = await server.historical(body)
+        assert result['known_at_decision']['prior_close'] is None  # fewer than five earlier bars; never 900
+        assert result['exit_price'] == 80 and result['net_pnl'] == -20
+        assert any('opened through the stop' in note for note in result['notes'])
+    asyncio.run(run())

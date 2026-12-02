@@ -48,9 +48,23 @@ See [Emergent's database migration guide](https://help.emergent.sh/database-mong
 Install `backend/requirements-render.txt` and `backend/tests/requirements.txt`, plus pytest and pytest-xdist, in an isolated Python environment. Run:
 
 ```sh
-python -m pytest backend/tests/test_learning.py backend/tests/test_ai_assess.py
+python -m pytest backend/tests/test_learning.py backend/tests/test_ai_assess.py backend/tests/test_strategies.py
 ```
 
 The tests use an isolated database and mock external HTTP calls. They do not write to Emergent or Atlas or incur AI usage.
 
 From `frontend`, run `npm ci`, then build with `REACT_APP_BACKEND_URL` set. A local URL is suitable for a local build check; a deployed website requires its real backend address.
+
+## Real data comparison preview
+
+Analyse → Compare strategies runs two fixed long-only methods (20-session channel breakout and 20/50 simple moving average crossover), buy and hold, and cash over the same dates and starting money. Completed daily bars drive next-open entries. Costs, whole-share sizing, opening stop gaps and ambiguous same-bar exits are included. Full rules, source links, trade records and exclusions appear with the results. These are daily swing-trading examples; no intraday execution precision is implied.
+
+Broker details are a separate, human-readable plan. Current limit price and quantity start blank; historical simulated entries are never converted into current orders. The learner can copy or download the plan for manual review at a broker. There is no broker login, funding, account linking or order-submission integration.
+
+For a local preview without a database or AI key, build `frontend` with `REACT_APP_BACKEND_URL=''` and `REACT_APP_PREVIEW_READ_ONLY=true`. From the repository root run:
+
+```sh
+python -m uvicorn preview:app --app-dir backend --host 127.0.0.1 --port 8787
+```
+
+Open `http://127.0.0.1:8787/`. This serves the built website and real-data comparison endpoint locally. Saved journals, database imports and AI assessments are unavailable in this mode. The regular Render deployment continues to run `server:app` with its configured database.
