@@ -8,14 +8,15 @@ from dateutil import parser as dparser
 NS = {"a": "http://www.w3.org/2005/Atom", "media": "http://search.yahoo.com/mrss/", "yt": "http://www.youtube.com/xml/schemas/2015"}
 CASHTAG = re.compile(r"\$([A-Z]{1,5}(?:\.AX)?)\b")
 _cache = {}
+RETIRED_SOURCE_SLUGS = ["tradertv-live", "bear-bull-traders"]
 
 DEFAULT_SOURCES = [
-    {"slug": "tradertv-live", "name": "TraderTV Live", "url": "https://tradertv.live/", "region": "US",
-     "feed_url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCn75vF3UxwWeWPAY4-5Z6HQ", "feed_type": "YouTube"},
+    {"slug": "the-bull-share-tips", "name": "The Bull - 18 Share Tips", "url": "https://thebull.com.au/category/18-share-tips/",
+     "region": "AU", "feed_url": "https://thebull.com.au/category/18-share-tips/feed/", "feed_type": "RSS"},
+    {"slug": "stocktitan-news", "name": "StockTitan company news", "url": "https://www.stocktitan.net/news/",
+     "region": "US", "feed_url": "https://www.stocktitan.net/rss", "feed_type": "RSS"},
     {"slug": "smb-capital", "name": "SMB Capital", "url": "https://www.youtube.com/@smbcapital", "region": "US",
      "feed_url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCg3B_joekBGJ1s_4fRjsMKA", "feed_type": "YouTube"},
-    {"slug": "bear-bull-traders", "name": "Bear Bull Traders", "url": "https://bearbulltraders.com/", "region": "US",
-     "feed_url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCfO2yCpx6_XU-xovhpJuaYw", "feed_type": "YouTube"},
 ]
 
 

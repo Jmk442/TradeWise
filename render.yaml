@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: tradewise-training-api
+    runtime: python
+    plan: starter
+    repo: https://github.com/Jmk442/TradeWise
+    branch: codex/written-ideas-training
+    rootDir: backend
+    buildCommand: pip install -r requirements-render.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    autoDeployTrigger: "off"
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.12
+      - key: DB_NAME
+        value: tradewise_training
+      - key: MONGO_URL
+        sync: false
+      - key: CORS_ORIGINS
+        value: https://tradewise-training.netlify.app
+      - key: CORS_ORIGIN_REGEX
+        value: 'https://[a-z0-9-]+--tradewise-training\.netlify\.app'
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-5.5

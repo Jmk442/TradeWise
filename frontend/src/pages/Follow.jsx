@@ -12,6 +12,7 @@ import { Section, Loading, ErrorNote, Empty, StatusLabel, Field, Why } from "@/c
 import { SetupDialog } from "@/components/SetupDialog";
 import { TradeDialog } from "@/components/TradeDialog";
 import { ChannelsPanel } from "@/components/ChannelsPanel";
+import { LearningIdeas } from "@/components/LearningIdeas";
 
 const Scorecard = ({ source, onClose }) => {
   const [d, setD] = useState(null);
@@ -163,7 +164,7 @@ export default function Follow() {
     await api.patch(`/sources/${s.id}`, null, { params: { followed: v } });
     await loadSources(); loadFeed();
   };
-  const fromFeed = (it) => setSetupPrefill({ source_id: it.source_id, source_name: it.source_name, source_url: it.link, published_at: it.published, reported_text: it.title, ticker: it.cashtags[0] || "", origin: "feed", market: "US" });
+  const fromFeed = (it) => setSetupPrefill({ source_id: it.source_id, source_name: it.source_name, source_url: it.link, published_at: it.published, reported_text: it.title, ticker: it.cashtags[0] || "", origin: "feed", market: it.region === "AU" ? "ASX" : it.region === "US" ? "US" : market });
   const fromImport = (x) => setSetupPrefill({ ticker: x.ticker, direction: x.direction, reported_text: x.reported_text, entry: x.entry ?? "", stop: x.stop ?? "", target: x.target ?? "", exit: x.exit ?? "", published_at: x.published_at, origin: x.platform, source_name: "" });
   const copy = (s) => setPractice({ kind: "simulated", ticker: s.ticker, market: s.market, direction: s.direction, entry_price: s.entry ?? s.latest_price ?? "", stop: s.stop ?? "", target: s.target ?? "", quantity: "", setup_id: s.id, notes: `Copied from ${s.source_name} setup` });
 
@@ -175,6 +176,8 @@ export default function Follow() {
       </div>
       {err && <ErrorNote text={err} />}
 
+      <LearningIdeas market={market} />
+
       <Section title="Sources" testid="sources-section" action={<Button variant="outline" className="h-11" data-testid="add-source-button" onClick={() => setAddSrc(true)}><Plus size={16} className="mr-1" /> Add</Button>}>
         <div className="grid gap-3 md:grid-cols-3">
           {sources.map((s) => (
@@ -182,7 +185,7 @@ export default function Follow() {
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <div className="font-heading font-semibold">{s.name}</div>
-                  <div className="text-xs text-muted-foreground">{s.feed_type} feed · covers {s.region === "AU" ? "ASX" : s.region}</div>
+                  <div className="text-xs text-muted-foreground">{s.feed_type === "YouTube" ? "Optional video lessons" : "Written feed"} · covers {s.region === "AU" ? "ASX" : s.region}</div>
                 </div>
                 <Switch data-testid={`follow-toggle-${s.slug}`} checked={s.followed} onCheckedChange={(v) => toggle(s, v)} aria-label={`Follow ${s.name}`} />
               </div>

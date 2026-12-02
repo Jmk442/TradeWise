@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import os
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from typing import Annotated, Any, List, Literal, Optional
 from zoneinfo import ZoneInfo
@@ -9,9 +9,9 @@ from zoneinfo import ZoneInfo
 from bson import ObjectId
 from dateutil import parser as dparser
 from dotenv import load_dotenv
-from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException, Query
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_serializer, field_validator
 from starlette.middleware.cors import CORSMiddleware
 
 ROOT_DIR = Path(__file__).parent
@@ -21,14 +21,26 @@ import market as mk  # noqa: E402
 import feeds  # noqa: E402
 import channels as chn  # noqa: E402
 import calendar_data as cal  # noqa: E402
+import learning  # noqa: E402
+import strategies  # noqa: E402
 from ai_assess import run_assessment  # noqa: E402
 
-client = AsyncIOMotorClient(os.environ["MONGO_URL"])
+client = AsyncIOMotorClient(os.environ["MONGO_URL"], serverSelectionTimeoutMS=10000)
 db = client[os.environ["DB_NAME"]]
 app = FastAPI()
 api = APIRouter(prefix="/api")
 logger = logging.getLogger("tradewise")
 logging.basicConfig(level=logging.INFO)
+
+
+@app.get("/health")
+async def health():
+    try:
+        await asyncio.wait_for(db.command("ping"), timeout=5)
+    except Exception:
+        raise HTTPException(503, "Database connection is unavailable.")
+    return {"status": "ok", "build_commit": os.environ.get("RENDER_GIT_COMMIT"),
+            "ai_configured": bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("EMERGENT_LLM_KEY"))}
 
 PyObjectId = Annotated[str, BeforeValidator(lambda v: str(v) if isinstance(v, ObjectId) else v)]
 Market = Literal["US", "ASX"]
@@ -114,6 +126,21 @@ class OutcomeIn(BaseModel):
     exit: Optional[float] = None
 
 
+class LearningPlan(BaseModel):
+    reason: str = Field(min_length=1, max_length=2000)
+    risk: str = Field(min_length=1, max_length=2000)
+    review_on: date
+
+    @field_validator("reason", "risk", mode="before")
+    @classmethod
+    def trim_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_serializer("review_on")
+    def serialize_review_on(self, value):
+        return value.isoformat()
+
+
 class TradeIn(BaseModel):
     kind: Literal["actual", "simulated", "hypothetical"]
     ticker: str
@@ -131,6 +158,8 @@ class TradeIn(BaseModel):
     assessment_id: Optional[str] = None
     setup_id: Optional[str] = None
     fees: float = Field(default=0, ge=0)
+    learning_id: Optional[str] = None
+    learning_plan: Optional[LearningPlan] = None
 
 
 class Trade(BaseDocument, TradeIn):
@@ -386,17 +415,21 @@ async def historical(body: HistoricalIn):
     notes = []
     try:
         _, before = await mk.chart(symbol, interval="1d", period1=(dt - timedelta(days=60)).timestamp(), period2=dt.timestamp(), ttl=3600)
+        # A daily timestamp is its open, not the time its high/low/close became known.
+        before = [c for c in before if datetime.fromtimestamp(c["t"], tz).date() < dt.date()]
         intraday = body.horizon == "same_day" and (now - dt).days <= 55
         if intraday:
-            day_close = dt.replace(hour=cfg["close"].hour, minute=cfg["close"].minute, second=0)
+            close_time = cfg["early"] if dt.date().isoformat() in cfg["early_close"] else cfg["close"]
+            day_close = dt.replace(hour=close_time.hour, minute=close_time.minute, second=0)
             _, after = await mk.chart(symbol, interval="5m", period1=dt.timestamp(), period2=day_close.timestamp() + 60, ttl=3600)
-            after = [c for c in after if dt.timestamp() - 1 <= c["t"] <= day_close.timestamp()]
+            after = [c for c in after if dt.timestamp() - 1 <= c["t"] < day_close.timestamp() and c["t"] + 300 <= now.timestamp()]
             notes.append("Intraday 5-minute bars from the decision time to that day's close.")
         else:
             days = {"same_day": 1, "5d": 5, "20d": 20}[body.horizon]
             _, after = await mk.chart(symbol, interval="1d", period1=(dt - timedelta(days=1)).timestamp(),
                                        period2=(dt + timedelta(days=days * 2 + 4)).timestamp(), ttl=3600)
             after_open = dt.time() > cfg["open"]
+            after = strategies.completed_bars(after, body.market, now)
             after = [c for c in after if (datetime.fromtimestamp(c["t"], tz).date() > dt.date()) or
                      (not after_open and datetime.fromtimestamp(c["t"], tz).date() == dt.date())][:days]
             if body.horizon == "same_day":
@@ -407,18 +440,19 @@ async def historical(body: HistoricalIn):
     if not after:
         raise HTTPException(422, "No price data after that time (market closed, holiday or no coverage).")
     entry = body.entry_price or after[0]["o"]
+    check_levels(body.direction, entry, body.stop, body.target)
     if not body.entry_price:
         notes.append("No entry price given: used the first available open after the decision time.")
     hit, exit_price, exit_t = None, after[-1]["c"], after[-1]["t"]
-    long = body.direction == "long"
     for c in after:
-        s_hit = body.stop and ((c["l"] <= body.stop) if long else (c["h"] >= body.stop))
-        t_hit = body.target and ((c["h"] >= body.target) if long else (c["l"] <= body.target))
-        if s_hit or t_hit:
-            if s_hit and t_hit:
+        price, reason, ambiguous = strategies.exit_for_bar(c, body.stop, body.target, body.direction)
+        if price is not None:
+            if ambiguous:
                 notes.append("Stop and target were both inside the same bar; order is unknown, so the stop was assumed first (conservative).")
-            hit = "stop" if s_hit else "target"
-            exit_price, exit_t = (body.stop if s_hit else body.target), c["t"]
+            if reason == "stop at opening gap":
+                notes.append("Price opened through the stop; the opening price was used before slippage, rather than assuming a fill at the stop level.")
+            hit = "stop" if reason.startswith("stop") else "target"
+            exit_price, exit_t = price, c["t"]
             break
     gross = pnl(body.direction, entry, exit_price, body.quantity)
     fees = round(body.fees_per_side * 2, 2)
@@ -426,6 +460,8 @@ async def historical(body: HistoricalIn):
     info = mk.indicators(before) if before else {}
     return {
         "symbol": symbol, "currency": cfg["currency"], "decision_at": dt.isoformat(), "entry": entry,
+        "entry_at": dt.isoformat() if body.entry_price else datetime.fromtimestamp(after[0]["t"], tz).isoformat(),
+        "inputs": body.model_dump(mode="json"),
         "exit_price": exit_price, "exit_at": datetime.fromtimestamp(exit_t, tz).isoformat(), "exit_reason": hit or "end of window",
         "high": max(c["h"] for c in after), "low": min(c["l"] for c in after),
         "move_pct": round((after[-1]["c"] / entry - 1) * 100, 2),
@@ -440,6 +476,8 @@ async def historical(body: HistoricalIn):
 
 # ---------- Sources & Feeds ----------
 async def ensure_sources():
+    await db.sources.update_many({"slug": {"$in": feeds.RETIRED_SOURCE_SLUGS}},
+                                 {"$set": {"followed": False, "archived": True}})
     for s in feeds.DEFAULT_SOURCES:
         if not await db.sources.find_one({"slug": s["slug"]}):
             await db.sources.insert_one(Source(**s).to_mongo())
@@ -447,7 +485,7 @@ async def ensure_sources():
 
 @api.get("/sources")
 async def list_sources():
-    docs = await db.sources.find().sort("created_at", 1).to_list(100)
+    docs = await db.sources.find({"archived": {"$ne": True}}).sort("created_at", 1).to_list(100)
     return [Source.from_mongo(d).out() for d in docs]
 
 
@@ -464,7 +502,7 @@ async def add_source(body: SourceIn):
 
 @api.patch("/sources/{sid}")
 async def toggle_source(sid: str, followed: bool):
-    r = await db.sources.update_one({"_id": oid(sid)}, {"$set": {"followed": followed}})
+    r = await db.sources.update_one({"_id": oid(sid), "archived": {"$ne": True}}, {"$set": {"followed": followed}})
     if not r.matched_count:
         raise HTTPException(404, "Source not found")
     return {"ok": True}
@@ -472,7 +510,7 @@ async def toggle_source(sid: str, followed: bool):
 
 @api.get("/feed")
 async def feed():
-    sources = [Source.from_mongo(d) for d in await db.sources.find({"followed": True, "feed_url": {"$ne": None}}).to_list(100)]
+    sources = [Source.from_mongo(d) for d in await db.sources.find({"followed": True, "archived": {"$ne": True}, "feed_url": {"$ne": None}}).to_list(100)]
     results = await asyncio.gather(*(feeds.fetch_feed(s.feed_url) for s in sources))
     items, errors = [], []
     for s, (its, err) in zip(sources, results):
@@ -487,6 +525,44 @@ async def feed():
 @api.post("/import/parse")
 async def import_parse(body: ImportIn):
     return {"candidates": feeds.parse_messages(body.text, body.platform)}
+
+
+@api.post("/learning/sync")
+async def sync_learning():
+    return await learning.sync(db)
+
+
+@api.get("/learning/ideas")
+async def learning_ideas(market: Market = "ASX", limit: Annotated[int, Query(ge=1, le=30)] = 3):
+    sources = await db.sources.find({"followed": True, "slug": {"$in": list(learning.SOURCES)}}).to_list(100)
+    source_ids = [str(s["_id"]) for s in sources]
+    docs = await db.learning_ideas.find({"market": market, "source_id": {"$in": source_ids}}).sort("published_at", -1).limit(limit).to_list(limit)
+    quotes = await quotes_for([d["symbol"] for d in docs])
+    async def history(symbol):
+        try:
+            _, candles = await mk.chart(symbol, "6mo", "1d", ttl=600)
+            return symbol, candles
+        except mk.DataError:
+            return symbol, []
+    histories = dict(await asyncio.gather(*(history(symbol) for symbol in quotes)))
+    items = []
+    now = datetime.now(timezone.utc)
+    for doc in docs:
+        q = quotes.get(doc["symbol"])
+        currency = mk.MARKETS[market]["currency"]
+        if q and q.get("currency") != currency:
+            q = None
+        if not doc.get("baseline") and q and q["price"] > 0:
+            baseline = {"price": q["price"], "as_of": q["as_of"], "observed_at": now_iso()}
+            await db.learning_ideas.update_one({"_id": doc["_id"], "baseline": None}, {"$set": {"baseline": baseline}})
+            doc = await db.learning_ideas.find_one({"_id": doc["_id"]})
+        published = learning.timestamp(doc.get("published_at"))
+        items.append({**doc, "id": str(doc["_id"]), "_id": None, "currency": currency,
+                      "latest_price": q["price"] if q else None, "latest_price_at": q["as_of"] if q else None,
+                      "historical": not published or now - published > timedelta(days=7),
+                      "lesson": learning.lesson(doc), "feedback": learning.feedback(doc, q),
+                      "review": learning.market_review(doc, q, histories.get(doc["symbol"], []))})
+    return {"items": items, "sources": [{"name": s["name"], "region": s["region"], "sync": s.get("learning_sync")} for s in sources]}
 
 
 # ---------- Setups & Freshness ----------
@@ -627,6 +703,8 @@ async def enrich_trades(docs):
     qs = await quotes_for([t["symbol"] for t in trades if t["status"] == "open"])
     aids = [ObjectId(t["assessment_id"]) for t in trades if t.get("assessment_id") and ObjectId.is_valid(t["assessment_id"])]
     amap = {str(a["_id"]): a for a in await db.assessments.find({"_id": {"$in": aids}}).to_list(500)}
+    learning_ids = [t["learning_id"] for t in trades if t.get("learning_id")]
+    ideas = {d["_id"]: d for d in await db.learning_ideas.find({"_id": {"$in": learning_ids}}).to_list(500)} if learning_ids else {}
     for t in trades:
         q = qs.get(t["symbol"]) if t["status"] == "open" else None
         t["latest_price"] = q["price"] if q else None
@@ -655,6 +733,15 @@ async def enrich_trades(docs):
                 if abs(t["assessment"]["change_since_pct"]) >= 5 and t["status"] == "open":
                     flags.append(f"Moved {t['assessment']['change_since_pct']}% since your assessment.")
         t["needs_review"] = flags
+        idea = ideas.get(t.get("learning_id"))
+        if idea:
+            t["learning"] = {"source_name": idea["source_name"], "source_url": idea["source_url"],
+                             "published_at": idea["published_at"], "stance": idea["stance"],
+                             "headline": idea["headline"], "source_kind": idea["source_kind"]}
+            plan = t.get("learning_plan") or {}
+            review_on = plan.get("review_on")
+            if review_on and review_on <= datetime.now(ZoneInfo(mk.MARKETS[t["market"]]["tz"])).date().isoformat():
+                flags.append("Your practice review date has arrived. Compare the result with your original reasoning.")
     return trades
 
 
@@ -670,6 +757,16 @@ async def list_trades(market: Optional[Market] = None, kind: Optional[str] = Non
 
 @api.post("/trades")
 async def create_trade(body: TradeIn):
+    if body.learning_id:
+        idea = await db.learning_ideas.find_one({"_id": body.learning_id})
+        if not idea:
+            raise HTTPException(404, "Learning idea not found.")
+        if body.kind != "simulated" or not body.learning_plan:
+            raise HTTPException(422, "Learning ideas need a practice trade with your reasoning, risk and review date.")
+        if body.market != idea["market"] or body.ticker.upper().removesuffix(".AX") != idea["ticker"]:
+            raise HTTPException(422, "The practice stock and market must match the original learning idea.")
+        if not body.entry_time:
+            raise HTTPException(422, "Record when you made this practice decision.")
     if body.status == "closed" and not (body.exit_price and body.exit_time):
         raise HTTPException(422, "A closed trade needs an actual exit price and exit time.")
     check_levels(body.direction, body.entry_price, body.stop, body.target)
@@ -1018,6 +1115,15 @@ async def calendar(market: Market = "ASX"):
 
 
 # ---------- Background ----------
+async def learning_loop():
+    while True:
+        try:
+            await learning.sync(db)
+        except Exception:
+            logger.exception("learning source sync error")
+        await asyncio.sleep(600)
+
+
 async def background_loop():
     while True:
         try:
@@ -1037,7 +1143,7 @@ async def background_loop():
 async def today(market: Market = "ASX"):
     overview, setups, trades, trend, watch = await asyncio.gather(
         market_overview(market), list_setups(market=market), list_trades(market=market), mk.trending(market), list_watch(market))
-    followed_docs = await db.sources.find({"followed": True}).to_list(100)
+    followed_docs = await db.sources.find({"followed": True, "archived": {"$ne": True}}).to_list(100)
     followed = {str(d["_id"]) for d in followed_docs}
     watching = [s for s in setups if s["status"] == "Source verified" and (not s.get("source_id") or s["source_id"] in followed)][:3]
     positions = [t for t in trades if t["kind"] == "actual" and t["status"] == "open"]
@@ -1072,8 +1178,10 @@ async def today(market: Market = "ASX"):
             "needs_review": review, "us_sources_note": note}
 
 
+api.include_router(strategies.router)
 app.include_router(api)
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+                   allow_origin_regex=os.environ.get("CORS_ORIGIN_REGEX"),
                    allow_methods=["*"], allow_headers=["*"])
 
 
@@ -1082,9 +1190,16 @@ async def startup():
     await ensure_sources()
     await db.alerts.create_index("key", unique=True)
     await db.setups.create_index("ext_key", sparse=True)
+    await db.learning_ideas.create_index([("market", 1), ("source_id", 1), ("published_at", -1)])
     app.state.bg = asyncio.create_task(background_loop())
+    app.state.learning_bg = asyncio.create_task(learning_loop())
 
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    tasks = [getattr(app.state, name, None) for name in ("bg", "learning_bg")]
+    for task in tasks:
+        if task:
+            task.cancel()
+    await asyncio.gather(*(task for task in tasks if task), return_exceptions=True)
     client.close()

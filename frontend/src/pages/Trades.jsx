@@ -25,7 +25,7 @@ const CloseDialog = ({ trade, onClose, onDone }) => {
     <Dialog open={!!trade} onOpenChange={(o) => !o && onClose()}>
       <DialogContent data-testid="close-trade-dialog">
         <DialogHeader><DialogTitle className="font-heading">Close {trade?.ticker}</DialogTitle>
-          <DialogDescription>Enter the actual exit from your broker. Realised P&L is only calculated from a recorded exit.</DialogDescription></DialogHeader>
+          <DialogDescription>{trade?.kind === "simulated" ? "Enter the assumed practice exit and time. Your result will use the entry and exit you recorded." : "Enter the actual exit from your broker. Realised P&L is only calculated from a recorded exit."}</DialogDescription></DialogHeader>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Exit price"><Input data-testid="close-exit-price-input" type="number" step="any" value={p} onChange={(e) => setP(e.target.value)} className="h-11" /></Field>
           <Field label="Exit time"><Input data-testid="close-exit-time-input" type="datetime-local" value={t} onChange={(e) => setT(e.target.value)} className="h-11" /></Field>
@@ -66,6 +66,16 @@ const TradeRow = ({ t, onCloseTrade, onChanged }) => {
           {t.assessment.change_since_pct !== undefined && <span className={`num font-medium ${tone(t.assessment.change_since_pct)}`}>Change since: {pct(t.assessment.change_since_pct)}</span>}
         </div>
       )}
+      {t.learning && <div className="space-y-2 rounded-lg bg-secondary p-3 text-sm" data-testid="practice-review">
+        <p className="font-medium">Review your practice decision</p>
+        <p className="text-xs text-muted-foreground">{t.learning.source_name} · published {stamp(t.learning.published_at)} · {t.learning.stance}</p>
+        <p><strong>Your reasoning.</strong> {t.learning_plan?.reason}</p>
+        <p><strong>Your risk.</strong> {t.learning_plan?.risk}</p>
+        <p><strong>Review on.</strong> {t.learning_plan?.review_on}</p>
+        <p>{t.status === "open" ? "Compare the delayed price and estimated practice result above with your original view. Is the evidence still true? Has your stop or target been reached at the latest observation?" : "Compare your recorded practice exit with your original view. Did the evidence support your decision, or did price move for another reason?"}</p>
+        <p className="text-xs text-muted-foreground">The result uses your assumed entries and exits. Price observations can miss moves between updates. Check fees, slippage and new announcements when reviewing.</p>
+        <a href={t.learning.source_url} target="_blank" rel="noreferrer" className="inline-block text-primary underline">Revisit the original source</a>
+      </div>}
       {t.needs_review.map((f) => <div key={f} className="flex items-center gap-1 text-xs text-warn"><AlertTriangle size={12} /> {f}</div>)}
       {t.notes && <div className="text-xs text-muted-foreground">{t.notes}</div>}
       <div className="flex gap-2 border-t pt-2">

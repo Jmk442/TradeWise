@@ -9,8 +9,9 @@ import { useApp } from "@/context/AppContext";
 import { Field, ErrorNote, Loading, Empty } from "@/components/Bits";
 import { AssessmentReport } from "@/components/AssessmentReport";
 import { HistoricalCheck } from "@/components/HistoricalCheck";
+import { StrategyCompare } from "@/components/StrategyCompare";
 
-const MODES = [["check", "Check my buy"], ["history", "What would have happened"], ["saved", "Saved assessments"]];
+const MODES = [["check", "Check my buy"], ["compare", "Compare strategies"], ["history", "What would have happened"], ["saved", "Saved assessments"]];
 const blank = { direction: "long", entry_price: "", quantity: "", buy_time: "", stop: "", target: "", notes: "" };
 
 const CheckBuy = ({ initialTicker }) => {
@@ -101,7 +102,7 @@ const Saved = () => {
 
 export default function Analyse() {
   const [params] = useSearchParams();
-  const [mode, setMode] = useState("check");
+  const [mode, setMode] = useState(() => MODES.some(([v]) => v === params.get("mode")) ? params.get("mode") : "check");
   return (
     <div className="space-y-6" data-testid="analyse-page">
       <div>
@@ -115,6 +116,7 @@ export default function Analyse() {
         ))}
       </div>
       {mode === "check" && <CheckBuy initialTicker={params.get("ticker")} />}
+      {mode === "compare" && <StrategyCompare key={params.get("ticker") || "compare"} initialTicker={params.get("ticker")} />}
       {mode === "history" && <HistoricalCheck />}
       {mode === "saved" && <Saved />}
     </div>
