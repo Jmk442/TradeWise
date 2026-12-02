@@ -10,13 +10,14 @@ export const LearningIdeas = ({ market }) => {
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [practice, setPractice] = useState(null);
+  const [limit, setLimit] = useState(3);
   const load = useCallback(async (signal) => {
     try {
-      const result = await api.get("/learning/ideas", { params: { market }, signal });
+      const result = await api.get("/learning/ideas", { params: { market, limit }, signal });
       setData(result.data);
       setError(null);
     } catch (e) { if (!signal?.aborted) setError(errMsg(e)); }
-  }, [market]);
+  }, [market, limit]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -48,7 +49,7 @@ export const LearningIdeas = ({ market }) => {
     <Section title="Learn from written stock ideas" testid="learning-ideas"
       action={<Button variant="outline" disabled={busy} onClick={sync} className="h-11">{busy ? "Checking sources…" : "Check sources"}</Button>}>
       <p className="mb-4 max-w-3xl text-sm text-muted-foreground">
-        Sources are checked every 10 minutes and delayed prices every 2 minutes while TradeWise is running. Read the evidence, explain your own view,
+        Start with a few recent ideas and the market checks beside them. Sources are checked every 10 minutes and delayed prices every 2 minutes while TradeWise is running. Read the evidence, explain your own view,
         then try a practice decision. Open <Link to="/trades" className="text-primary underline">My Trades</Link> to review its progress.
       </p>
       {error && <ErrorNote text={error} />}
@@ -75,6 +76,14 @@ export const LearningIdeas = ({ market }) => {
             {idea.excerpt && <p className="text-sm text-muted-foreground">{idea.excerpt}</p>}
             <p className="text-sm"><strong>Why it appeared.</strong> {idea.lesson.why}</p>
             <p className="text-xs text-muted-foreground">{idea.lesson.source_context}</p>
+            {idea.review && <div className="space-y-3 border-t pt-3">
+              <p className="text-sm font-medium">{idea.review.status === "ready" ? "Market checks completed" : "Market checks need more data"} · <span className="text-xs font-normal text-muted-foreground">{stamp(idea.review.checked_at)}</span></p>
+              {idea.review.observations.map((check) => <div key={check.observation} className="text-sm">
+                <p>{check.observation}</p><p className="mt-1 text-muted-foreground">{check.meaning}</p>
+              </div>)}
+              {idea.review.missing.map((item) => <p key={item} className="text-sm text-warn">{item}</p>)}
+              <p className="text-sm">{idea.review.conclusion}</p>
+            </div>}
             <div className="flex flex-wrap gap-x-6 gap-y-2 text-xs">
               <span>First observed {money(idea.baseline?.price, idea.currency)} · {stamp(idea.baseline?.as_of)}</span>
               <span>Latest delayed {money(idea.latest_price, idea.currency)} · {stamp(idea.latest_price_at)}</span>
@@ -90,11 +99,13 @@ export const LearningIdeas = ({ market }) => {
             </details>
             <div className="flex flex-wrap items-center gap-4 border-t pt-3">
               <a href={idea.source_url} target="_blank" rel="noreferrer" className="text-sm text-primary underline">Read the original</a>
-              <Button variant="secondary" onClick={() => startPractice(idea)} className="h-11">Make a practice decision</Button>
+              <Link to={`/analyse?ticker=${encodeURIComponent(idea.ticker)}`} className="text-sm text-primary underline">Explore the full analysis</Link>
+              <Button variant="secondary" disabled={idea.review?.status === "needs_data"} onClick={() => startPractice(idea)} className="h-11">Make a practice decision</Button>
             </div>
           </article>
         ))}
       </div>
+      {data?.items.length >= limit && limit < 30 && <Button variant="outline" onClick={() => setLimit((value) => value + 3)} className="mt-4 h-11">Study three more ideas</Button>}
       <TradeDialog open={!!practice} onOpenChange={(open) => !open && setPractice(null)} prefill={practice} />
     </Section>
   );

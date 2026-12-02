@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from bson import ObjectId
 from dateutil import parser as dparser
 from dotenv import load_dotenv
-from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException, Query
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_serializer, field_validator
 from starlette.middleware.cors import CORSMiddleware
@@ -24,12 +24,22 @@ import calendar_data as cal  # noqa: E402
 import learning  # noqa: E402
 from ai_assess import run_assessment  # noqa: E402
 
-client = AsyncIOMotorClient(os.environ["MONGO_URL"])
+client = AsyncIOMotorClient(os.environ["MONGO_URL"], serverSelectionTimeoutMS=10000)
 db = client[os.environ["DB_NAME"]]
 app = FastAPI()
 api = APIRouter(prefix="/api")
 logger = logging.getLogger("tradewise")
 logging.basicConfig(level=logging.INFO)
+
+
+@app.get("/health")
+async def health():
+    try:
+        await asyncio.wait_for(db.command("ping"), timeout=5)
+    except Exception:
+        raise HTTPException(503, "Database connection is unavailable.")
+    return {"status": "ok", "build_commit": os.environ.get("RENDER_GIT_COMMIT"),
+            "ai_configured": bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("EMERGENT_LLM_KEY"))}
 
 PyObjectId = Annotated[str, BeforeValidator(lambda v: str(v) if isinstance(v, ObjectId) else v)]
 Market = Literal["US", "ASX"]
@@ -515,11 +525,18 @@ async def sync_learning():
 
 
 @api.get("/learning/ideas")
-async def learning_ideas(market: Market = "ASX"):
+async def learning_ideas(market: Market = "ASX", limit: Annotated[int, Query(ge=1, le=30)] = 3):
     sources = await db.sources.find({"followed": True, "slug": {"$in": list(learning.SOURCES)}}).to_list(100)
     source_ids = [str(s["_id"]) for s in sources]
-    docs = await db.learning_ideas.find({"market": market, "source_id": {"$in": source_ids}}).sort("published_at", -1).to_list(60)
+    docs = await db.learning_ideas.find({"market": market, "source_id": {"$in": source_ids}}).sort("published_at", -1).limit(limit).to_list(limit)
     quotes = await quotes_for([d["symbol"] for d in docs])
+    async def history(symbol):
+        try:
+            _, candles = await mk.chart(symbol, "6mo", "1d", ttl=600)
+            return symbol, candles
+        except mk.DataError:
+            return symbol, []
+    histories = dict(await asyncio.gather(*(history(symbol) for symbol in quotes)))
     items = []
     now = datetime.now(timezone.utc)
     for doc in docs:
@@ -535,7 +552,8 @@ async def learning_ideas(market: Market = "ASX"):
         items.append({**doc, "id": str(doc["_id"]), "_id": None, "currency": currency,
                       "latest_price": q["price"] if q else None, "latest_price_at": q["as_of"] if q else None,
                       "historical": not published or now - published > timedelta(days=7),
-                      "lesson": learning.lesson(doc), "feedback": learning.feedback(doc, q)})
+                      "lesson": learning.lesson(doc), "feedback": learning.feedback(doc, q),
+                      "review": learning.market_review(doc, q, histories.get(doc["symbol"], []))})
     return {"items": items, "sources": [{"name": s["name"], "region": s["region"], "sync": s.get("learning_sync")} for s in sources]}
 
 
@@ -1154,6 +1172,7 @@ async def today(market: Market = "ASX"):
 
 app.include_router(api)
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+                   allow_origin_regex=os.environ.get("CORS_ORIGIN_REGEX"),
                    allow_methods=["*"], allow_headers=["*"])
 
 

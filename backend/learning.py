@@ -158,6 +158,39 @@ def feedback(idea, quote):
             "message": f"The quoted price has {movement} since this app first observed the idea. Look for new announcements and changes in market conditions, then compare them with your original reasoning. A price move alone cannot establish its cause."}
 
 
+def market_review(idea, quote, candles):
+    """Explain deterministic market checks and identify missing evidence."""
+    observations = []
+    missing = []
+    if not idea.get("source_url") or timestamp(idea.get("published_at")) is None:
+        missing.append("A dated original source is needed to check the idea.")
+    if quote is None:
+        missing.append("Current market data is unavailable for this stock.")
+    else:
+        quoted_at = timestamp(quote.get("as_of"))
+        now = datetime.now(timezone.utc)
+        if not quoted_at or quoted_at > now + timedelta(minutes=5) or now - quoted_at > timedelta(days=7):
+            missing.append("The quote's timestamp needs checking before using it for a practice decision.")
+        observations.append({"observation": f"The latest delayed quote is {quote['price']} {quote.get('currency', '')}.",
+                             "meaning": "This is an observed quote. Use its timestamp to judge how current it is."})
+    if len(candles) < 20:
+        missing.append("At least 20 daily price bars are needed to compare this stock's recent range and average.")
+    else:
+        levels = mk.indicators(candles)
+        observations.append({"observation": f"The last 20 daily bars ranged from {levels['low_20d']} to {levels['high_20d']}.",
+                             "meaning": "Check how close the price is to this recent range. A previous high or low can be crossed."})
+        if quote:
+            position = "above" if quote["price"] > levels["sma_20"] else "below" if quote["price"] < levels["sma_20"] else "at"
+            observations.append({"observation": f"The quote is {position} the 20-bar average of {levels['sma_20']}.",
+                                 "meaning": "This describes recent price behaviour. Check the company's news before interpreting the move."})
+        if levels.get("atr_14") is not None:
+            observations.append({"observation": f"The recent average daily trading range is {levels['atr_14']}.",
+                                 "meaning": "Larger normal moves can make a tight practice stop easy to reach. Compare the possible loss with your practice position size."})
+    return {"status": "ready" if not missing else "needs_data", "checked_at": datetime.now(timezone.utc).isoformat(),
+            "observations": observations, "missing": missing,
+            "conclusion": "Market checks are available. Read the source's reasoning, compare these observations, and write what evidence would change your view." if not missing else "Complete the missing checks before making a practice decision."}
+
+
 def lesson(idea):
     opinion = idea["source_kind"] == "Broker opinion"
     return {

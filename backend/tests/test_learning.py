@@ -40,6 +40,9 @@ def server(monkeypatch):
     spec.loader.exec_module(module)
     module.client.close()
     module.db = AsyncMongoMockClient().tradewise_unit_tests
+    async def no_history(*args, **kwargs):
+        raise learning.mk.DataError("History unavailable in this fixture")
+    monkeypatch.setattr(learning.mk, 'chart', no_history)
     learning._sync_lock = asyncio.Lock()
     return module
 
@@ -67,6 +70,40 @@ def test_feedback_waits_for_a_newer_price_and_never_backdates_entry():
     assert learning.feedback(idea, {'price': 110, 'as_of': '2026-12-01T00:59:00Z'})['change_pct'] is None
     assert learning.feedback(idea, {'price': 110, 'as_of': '2026-12-01T02:00:00Z'})['change_pct'] == 10
     assert learning.timestamp('2026-12-01') is None
+
+
+def test_market_review_explains_supplied_data_and_flags_missing_or_stale_quotes():
+    now = datetime.now(timezone.utc)
+    idea = {'source_url': 'https://example.com/article', 'published_at': now.isoformat()}
+    bars = [{'t': int((now - timedelta(days=25 - i)).timestamp()), 'o': 30 + i,
+             'h': 32 + i, 'l': 29 + i, 'c': 31 + i, 'v': 1000} for i in range(25)]
+    review = learning.market_review(idea, quote('BHP.AX'), bars)
+    assert review['status'] == 'ready'
+    assert any('below the 20-bar average' in o['observation'] for o in review['observations'])
+    assert any('34 to 56' in o['observation'] for o in review['observations'])
+    assert learning.market_review(idea, None, [])['status'] == 'needs_data'
+    old_quote = {**quote('BHP.AX'), 'as_of': (now - timedelta(days=10)).isoformat()}
+    assert learning.market_review(idea, old_quote, bars)['status'] == 'needs_data'
+    assert learning.market_review(idea, {**old_quote, 'as_of': None}, bars)['status'] == 'needs_data'
+
+
+def test_idea_endpoint_starts_with_three_and_validates_the_requested_limit(server, monkeypatch):
+    async def run():
+        await server.ensure_sources()
+        source = await server.db.sources.find_one({'slug': 'stocktitan-news'})
+        for i in range(5):
+            await server.db.learning_ideas.insert_one({'_id': f'idea-{i}', 'ticker': 'AAPL', 'market': 'US', 'symbol': 'AAPL',
+                'source_id': str(source['_id']), 'source_kind': 'Company announcement',
+                'published_at': datetime.now(timezone.utc).isoformat(), 'baseline': None})
+        async def safe_quote(symbol):
+            return quote(symbol)
+        monkeypatch.setattr(learning.mk, 'safe_quote', safe_quote)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            assert len((await client.get('/api/learning/ideas?market=US')).json()['items']) == 3
+            assert len((await client.get('/api/learning/ideas?market=US&limit=6')).json()['items']) == 5
+            assert (await client.get('/api/learning/ideas?limit=0')).status_code == 422
+            assert (await client.get('/api/learning/ideas?limit=31')).status_code == 422
+    asyncio.run(run())
 
 
 def test_import_retry_failure_and_practice_flow(server, monkeypatch):
